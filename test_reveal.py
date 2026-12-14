@@ -1,7 +1,8 @@
 import base64
+import gzip
 import unittest
 
-from reveal import reveal
+from reveal import gunzip_limited, is_gzip_encoded, reveal, safe_target
 
 INNER = (
     '<div class="postTitle"><h2><a href="/abss/example-title/">'
@@ -36,6 +37,34 @@ class RevealTests(unittest.TestCase):
         html = '<img src="https://example.com/cover.jpg">'
         out, _count = reveal(html)
         self.assertIn("example.com", out)
+
+
+class FetchHelperTests(unittest.TestCase):
+    def test_gzip_file_download_is_not_decompressed(self):
+        blob = gzip.compress(b"archive contents")
+        self.assertFalse(is_gzip_encoded("", "application/gzip", blob))
+        self.assertFalse(is_gzip_encoded("", "application/x-bittorrent", blob))
+
+    def test_gzip_encoded_page_is_decompressed(self):
+        blob = gzip.compress(b"<html></html>")
+        self.assertTrue(is_gzip_encoded("gzip", "application/octet-stream", blob))
+        self.assertTrue(is_gzip_encoded("", "text/html", blob))
+        self.assertEqual(gunzip_limited(blob), b"<html></html>")
+
+    def test_gzip_bomb_is_refused(self):
+        blob = gzip.compress(b"\0" * 5_000_000)
+        self.assertLess(len(blob), 100_000)
+        with self.assertRaises(OverflowError):
+            gunzip_limited(blob, limit=1_000_000)
+
+    def test_corrupt_gzip_raises_bad_gzip_file(self):
+        with self.assertRaises(gzip.BadGzipFile):
+            gunzip_limited(b"\x1f\x8bnot really gzip")
+
+    def test_safe_target_rejects_escapes(self):
+        for path in ("http://evil.example/", "//evil.example/x", "/a/../b", "/a\\b", "x"):
+            self.assertIsNone(safe_target(path), path)
+        self.assertEqual(safe_target("/?s=dune"), "https://audiobookbay.lu/?s=dune")
 
 
 if __name__ == "__main__":

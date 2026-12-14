@@ -17,6 +17,7 @@ import os
 import re
 import signal
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -151,16 +152,42 @@ def fetch(url: str) -> tuple[int, str, bytes]:
         with OPENER.open(req, timeout=20) as resp:
             status = getattr(resp, "status", 200)
             ctype = resp.headers.get("Content-Type", "")
+            encoding = resp.headers.get("Content-Encoding", "")
             data = resp.read(MAX_BYTES + 1)
     except HTTPError as exc:
         status = exc.code
         ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
+        encoding = exc.headers.get("Content-Encoding", "") if exc.headers else ""
         data = exc.read(MAX_BYTES + 1) if exc.fp else b""
     if len(data) > MAX_BYTES:
         raise OverflowError("upstream body too large")
-    if data[:2] == b"\x1f\x8b":
-        data = gzip.decompress(data)
+    if is_gzip_encoded(encoding, ctype, data):
+        data = gunzip_limited(data)
     return status, ctype, data
+
+
+def is_gzip_encoded(encoding: str, ctype: str, data: bytes) -> bool:
+    """True when the body is gzip transfer encoding rather than a .gz file being served."""
+    if data[:2] != b"\x1f\x8b":
+        return False
+    if "gzip" in encoding.lower():
+        return True
+    # Some servers compress despite Accept-Encoding: identity and omit the header.
+    # Only treat it as encoding for page-like responses, never for downloads.
+    kind = ctype.lower()
+    return not encoding and (kind == "" or kind.startswith("text/") or "xhtml" in kind)
+
+
+def gunzip_limited(data: bytes, limit: int = MAX_BYTES) -> bytes:
+    """Decompress gzip, refusing output larger than limit (a small body can inflate hugely)."""
+    try:
+        inflater = zlib.decompressobj(wbits=31)
+        out = inflater.decompress(data, limit + 1)
+    except zlib.error as exc:
+        raise gzip.BadGzipFile(str(exc)) from exc
+    if len(out) > limit:
+        raise OverflowError("decompressed upstream body too large")
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
